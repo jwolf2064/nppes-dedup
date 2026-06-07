@@ -1,0 +1,70 @@
+# docker-compose.yml — Local development stack
+version: '3.9'
+
+services:
+
+  # ── Local DynamoDB ───────────────────────────────────────────────────────
+  dynamodb-local:
+    image: amazon/dynamodb-local:latest
+    ports: ["8000:8000"]
+    command: ["-jar", "DynamoDBLocal.jar", "-sharedDb", "-inMemory"]
+
+  # ── LocalStack (S3) ──────────────────────────────────────────────────────
+  localstack:
+    image: localstack/localstack:latest
+    ports: ["4566:4566"]
+    environment:
+      SERVICES: s3
+      DEFAULT_REGION: us-east-1
+    volumes:
+      - "/var/run/docker.sock:/var/run/docker.sock"
+
+  # ── NestJS AWS Microservice ───────────────────────────────────────────────
+  nestjs:
+    build: ./nestjs-aws
+    ports: ["3000:3000"]
+    environment:
+      AWS_REGION: us-east-1
+      AWS_ACCESS_KEY_ID: local
+      AWS_SECRET_ACCESS_KEY: local
+      DYNAMODB_ENDPOINT: http://dynamodb-local:8000
+      DYNAMODB_TABLE: nppes-provider-credentials
+      S3_ENDPOINT: http://localstack:4566
+      S3_BUCKET: nppes-credential-documents
+    depends_on: [dynamodb-local, localstack]
+
+  # ── Spring Boot API Gateway ───────────────────────────────────────────────
+  spring-boot:
+    build: ./spring-boot-api
+    ports: ["8080:8080"]
+    environment:
+      NESTJS_BASE_URL: http://nestjs:3000
+      JWT_ISSUER_URI: http://localhost:8080   # override for local dev (no auth)
+    depends_on: [nestjs]
+
+  # ── Angular Frontend (dev server) ────────────────────────────────────────
+  angular:
+    image: node:20-alpine
+    working_dir: /app
+    volumes: ["./angular-frontend:/app"]
+    ports: ["4200:4200"]
+    command: sh -c "npm install && npx ng serve --host 0.0.0.0"
+    environment:
+      API_BASE_URL: http://localhost:8080
+    depends_on: [spring-boot]
+
+  # ── Init: create DynamoDB table & S3 bucket ──────────────────────────────
+  infra-init:
+    image: amazon/aws-cli:latest
+    volumes: ["./infra:/infra"]
+    environment:
+      AWS_ACCESS_KEY_ID: local
+      AWS_SECRET_ACCESS_KEY: local
+      AWS_REGION: us-east-1
+    entrypoint: >
+      sh -c "
+        sleep 5 &&
+        bash /infra/create-dynamodb-table.sh --local &&
+        aws --endpoint-url=http://localstack:4566 s3 mb s3://nppes-credential-documents
+      "
+    depends_on: [dynamodb-local, localstack]
